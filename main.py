@@ -12,6 +12,8 @@ from fastapi.responses import FileResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
+from products import canonical_name
+
 ROOT = Path(__file__).resolve().parent
 INDEX = ROOT / "static" / "index.html"
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
@@ -98,10 +100,20 @@ def init_db() -> None:
                 quantity DOUBLE PRECISION NOT NULL,
                 unit TEXT NOT NULL DEFAULT '',
                 category TEXT NOT NULL DEFAULT 'Прочее',
-                checked INTEGER NOT NULL DEFAULT 0
+                checked INTEGER NOT NULL DEFAULT 0,
+                original_name TEXT NOT NULL DEFAULT ''
             )
             """
         )
+        conn.execute(
+            "ALTER TABLE items ADD COLUMN IF NOT EXISTS original_name TEXT NOT NULL DEFAULT ''"
+        )
+        conn.execute("UPDATE items SET original_name = name WHERE original_name = ''")
+        for row in conn.execute("SELECT id, original_name FROM items").fetchall():
+            conn.execute(
+                "UPDATE items SET name = %s WHERE id = %s",
+                (canonical_name(row["original_name"]), row["id"]),
+            )
 
 
 def migrate_sqlite() -> None:
@@ -139,13 +151,14 @@ def migrate_sqlite() -> None:
         if items:
             conn.executemany(
                 """
-                INSERT INTO items (id, list_id, name, quantity, unit, category, checked)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO items (id, list_id, name, original_name, quantity, unit, category, checked)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 """,
                 [
                     (
                         r["id"],
                         r["list_id"],
+                        canonical_name(r["name"]),
                         r["name"],
                         r["quantity"],
                         r["unit"],
@@ -253,7 +266,8 @@ def normalize_unit(value: str | None) -> str:
 def row_to_item(row: dict) -> dict:
     return {
         "id": row["id"],
-        "name": row["name"],
+        "name": canonical_name(row["original_name"] or row["name"]),
+        "original_name": row["original_name"] or row["name"],
         "quantity": row["quantity"],
         "unit": normalize_unit(row["unit"]),
         "category": row["category"],
@@ -274,7 +288,7 @@ def get_list_or_404(conn, list_id: int) -> dict:
 def list_items(conn, list_id: int) -> list[dict]:
     rows = conn.execute(
         """
-        SELECT id, name, quantity, unit, category, checked
+        SELECT id, name, original_name, quantity, unit, category, checked
         FROM items WHERE list_id = %s ORDER BY id
         """,
         (list_id,),
@@ -300,11 +314,18 @@ def replace_items(conn, list_id: int, items: list[dict]) -> None:
     conn.execute("DELETE FROM items WHERE list_id = %s", (list_id,))
     conn.cursor().executemany(
         """
-        INSERT INTO items (list_id, name, quantity, unit, category, checked)
-        VALUES (%s, %s, %s, %s, %s, 0)
+        INSERT INTO items (list_id, name, original_name, quantity, unit, category, checked)
+        VALUES (%s, %s, %s, %s, %s, %s, 0)
         """,
         [
-            (list_id, it["name"], it["quantity"], it["unit"], it["category"])
+            (
+                list_id,
+                it["name"],
+                it.get("original_name") or it["name"],
+                it["quantity"],
+                it["unit"],
+                it["category"],
+            )
             for it in items
         ],
     )
@@ -342,7 +363,8 @@ def parse_model_json(raw: str) -> list[dict]:
         unit = normalize_unit(entry.get("unit"))
         items.append(
             {
-                "name": name,
+                "name": canonical_name(name),
+                "original_name": name,
                 "quantity": quantity,
                 "unit": unit,
                 "category": normalize_category(entry.get("category")),
@@ -495,8 +517,11 @@ def patch_item(list_id: int, item_id: int, body: ItemPatch):
         fields.append("checked = %s")
         values.append(int(body.checked))
     if body.name is not None:
+        typed = body.name.strip()
+        fields.append("original_name = %s")
+        values.append(typed)
         fields.append("name = %s")
-        values.append(body.name.strip())
+        values.append(canonical_name(typed))
     if body.quantity is not None:
         fields.append("quantity = %s")
         values.append(body.quantity)

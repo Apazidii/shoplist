@@ -1,14 +1,16 @@
 from main import normalize_unit, parse_model_json
+from products import canonical_name
 
 
 def test_valid_json():
     items = parse_model_json(
         '[{"name": "молоко", "quantity": 2, "unit": "л", "category": "Молочные продукты"}, {"name": "хлеб", "quantity": 1, "unit": ""}]'
     )
-    assert items[0]["name"] == "молоко"
+    assert items[0]["name"] == "Молоко"
+    assert items[0]["original_name"] == "молоко"
     assert items[0]["quantity"] == 2
     assert items[0]["category"] == "Молочные продукты"
-    assert items[1]["name"] == "хлеб"
+    assert items[1]["name"] == "Хлеб"
     assert items[1]["unit"] == "шт"
     assert items[1]["category"] == "Прочее"
 
@@ -32,6 +34,18 @@ def test_unit_aliases_and_default():
     assert normalize_unit("баночка") == "бан"
 
 
+def test_product_aliases_and_typos():
+    assert canonical_name("малако") == "Молоко"
+    assert canonical_name("молоко до 1,5% безлактозное") == "Молоко"
+    assert canonical_name("картофель") == "Картошка"
+    assert canonical_name("лук репчатый") == "Лук"
+    assert canonical_name("огурци") == "Огурцы"
+    assert canonical_name("памидоры") == "Помидоры"
+    assert canonical_name("vjkjrj") == "Молоко"
+    assert canonical_name("сыр творожный Sveza легкий") == "Творожный сыр"
+    assert canonical_name("редкий товар xyz") == "Редкий товар xyz"
+
+
 def test_unknown_category_falls_back():
     items = parse_model_json('[{"name": "соль", "category": "Космос"}]')
     assert items[0]["category"] == "Прочее"
@@ -50,6 +64,7 @@ if __name__ == "__main__":
     test_valid_json()
     test_fenced_json_and_default_qty()
     test_unit_aliases_and_default()
+    test_product_aliases_and_typos()
     test_unknown_category_falls_back()
     test_garbage_rejected()
     print("ok")

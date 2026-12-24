@@ -241,6 +241,11 @@
       border: 1px solid var(--line); border-radius: 16px;
       background: var(--card); color: var(--ink);
     }
+    .orig-toggle {
+      display: flex; align-items: center; gap: 10px;
+      min-height: 44px; margin: 0 0 8px; padding: 0 4px;
+    }
+    .orig-toggle input { width: 20px; height: 20px; }
     #hud.collapsed { display: none; }
     .group { margin-bottom: 16px; scroll-margin-top: 12px; }
     .group h3 {
@@ -365,6 +370,10 @@
             <button class="chip" data-filter="done" aria-pressed="false" type="button">Куплено</button>
           </div>
           <div class="chips" id="cats"></div>
+          <label class="orig-toggle">
+            <input type="checkbox" id="orig-names">
+            Исходные названия
+          </label>
         </div>
       </div>
       <p class="err hidden" id="detail-err"></p>
@@ -411,6 +420,7 @@
     let current = null;
     let filter = "left";
     let catFilter = "";
+    let showOriginal = localStorage.getItem("origNames") === "1";
 
     function qtyLabel(item) {
       return item.unit ? `${item.quantity} ${item.unit}` : String(item.quantity);
@@ -613,7 +623,7 @@
         <div class="name"></div>
         <div class="qty"></div>
         <button class="more" type="button" aria-label="Изменить">✎</button>`;
-      row.querySelector(".name").textContent = item.name;
+      row.querySelector(".name").textContent = showOriginal ? (item.original_name || item.name) : item.name;
       row.querySelector(".qty").textContent = qtyLabel(item);
       row.querySelector(".check i").textContent = item.checked ? "✓" : "";
       const toggle = () => toggleItem(item, row);
@@ -784,7 +794,7 @@
           <button class="danger" id="item-del" type="button">Удалить</button>
           <button class="primary" id="item-save" type="button">Сохранить</button>
         </div>`);
-      document.getElementById("item-name").value = item.name;
+      document.getElementById("item-name").value = showOriginal ? (item.original_name || item.name) : item.name;
       document.getElementById("item-qty").value = item.quantity;
       document.getElementById("item-unit").value = item.unit;
       const sel = document.getElementById("item-cat");
@@ -863,6 +873,12 @@
 
     setTheme(localStorage.getItem("theme") || "market");
     setHud(localStorage.getItem("hudOpen") !== "0");
+    document.getElementById("orig-names").checked = showOriginal;
+    document.getElementById("orig-names").addEventListener("change", (e) => {
+      showOriginal = e.target.checked;
+      localStorage.setItem("origNames", showOriginal ? "1" : "0");
+      if (current) renderList(current);
+    });
 
     document.getElementById("search").addEventListener("input", renderLists);
     document.getElementById("fab").addEventListener("click", createSheet);
