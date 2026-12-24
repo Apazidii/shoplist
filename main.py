@@ -1,0 +1,472 @@
+import json
+import os
+import sqlite3
+import time
+from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
+
+import httpx
+import psycopg
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from psycopg.rows import dict_row
+from pydantic import BaseModel, Field
+
+ROOT = Path(__file__).resolve().parent
+INDEX = ROOT / "static" / "index.html"
+DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
+CATEGORIES = [
+    "Овощи и фрукты",
+    "Молочные продукты",
+    "Мясо и рыба",
+    "Хлеб и выпечка",
+    "Бакалея",
+    "Заморозка",
+    "Напитки",
+    "Сладости",
+    "Бытовая химия",
+    "Прочее",
+]
+CATEGORY_SET = set(CATEGORIES)
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    wait_db()
+    init_db()
+    migrate_sqlite()
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+def load_dotenv(path: Path = ROOT / ".env") -> None:
+    if not path.exists():
+        return
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+load_dotenv()
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+SQLITE_PATH = Path(os.environ.get("SHOPLIST_DB") or (ROOT / "shoplist.db"))
+
+
+def wait_db() -> None:
+    if not DATABASE_URL:
+        raise RuntimeError("Не задан DATABASE_URL")
+    last_error = None
+    for _ in range(30):
+        try:
+            with psycopg.connect(DATABASE_URL) as conn:
+                conn.execute("SELECT 1")
+            return
+        except psycopg.Error as exc:
+            last_error = exc
+            time.sleep(1)
+    raise RuntimeError("Postgres недоступен") from last_error
+
+
+@contextmanager
+def db():
+    with psycopg.connect(DATABASE_URL, row_factory=dict_row) as conn:
+        yield conn
+
+
+def init_db() -> None:
+    with db() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS lists (
+                id SERIAL PRIMARY KEY,
+                title TEXT NOT NULL,
+                source_text TEXT NOT NULL DEFAULT '',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS items (
+                id SERIAL PRIMARY KEY,
+                list_id INTEGER NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                quantity DOUBLE PRECISION NOT NULL,
+                unit TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT 'Прочее',
+                checked INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+
+
+def migrate_sqlite() -> None:
+    if not SQLITE_PATH.exists():
+        return
+    with db() as conn:
+        if conn.execute("SELECT COUNT(*) AS n FROM lists").fetchone()["n"]:
+            return
+    src = sqlite3.connect(SQLITE_PATH)
+    src.row_factory = sqlite3.Row
+    try:
+        lists = src.execute(
+            "SELECT id, title, source_text, created_at FROM lists"
+        ).fetchall()
+        items = src.execute(
+            """
+            SELECT id, list_id, name, quantity, unit, category, checked
+            FROM items WHERE list_id IS NOT NULL
+            """
+        ).fetchall()
+    except sqlite3.Error:
+        return
+    finally:
+        src.close()
+    if not lists:
+        return
+    with db() as conn:
+        conn.executemany(
+            """
+            INSERT INTO lists (id, title, source_text, created_at)
+            VALUES (%s, %s, %s, %s)
+            """,
+            [(r["id"], r["title"], r["source_text"], r["created_at"]) for r in lists],
+        )
+        if items:
+            conn.executemany(
+                """
+                INSERT INTO items (id, list_id, name, quantity, unit, category, checked)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                """,
+                [
+                    (
+                        r["id"],
+                        r["list_id"],
+                        r["name"],
+                        r["quantity"],
+                        r["unit"],
+                        r["category"] if "category" in r.keys() else "Прочее",
+                        r["checked"],
+                    )
+                    for r in items
+                ],
+            )
+        conn.execute(
+            "SELECT setval(pg_get_serial_sequence('lists', 'id'), COALESCE((SELECT MAX(id) FROM lists), 1))"
+        )
+        conn.execute(
+            "SELECT setval(pg_get_serial_sequence('items', 'id'), COALESCE((SELECT MAX(id) FROM items), 1))"
+        )
+
+
+class ListIn(BaseModel):
+    title: str = Field(min_length=1)
+    text: str = ""
+
+
+class ListPatch(BaseModel):
+    title: str | None = Field(default=None, min_length=1)
+    text: str | None = None
+
+
+class ItemPatch(BaseModel):
+    checked: bool | None = None
+    name: str | None = Field(default=None, min_length=1)
+    quantity: float | None = Field(default=None, gt=0)
+    unit: str | None = None
+    category: str | None = None
+
+
+def normalize_category(value: str | None) -> str:
+    name = (value or "").strip()
+    for cat in CATEGORIES:
+        if cat.lower() == name.lower():
+            return cat
+    return "Прочее"
+
+
+def row_to_item(row: dict) -> dict:
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "quantity": row["quantity"],
+        "unit": row["unit"],
+        "category": row["category"],
+        "checked": bool(row["checked"]),
+    }
+
+
+def get_list_or_404(conn, list_id: int) -> dict:
+    row = conn.execute(
+        "SELECT id, title, source_text, created_at FROM lists WHERE id = %s",
+        (list_id,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "Список не найден")
+    return row
+
+
+def list_items(conn, list_id: int) -> list[dict]:
+    rows = conn.execute(
+        """
+        SELECT id, name, quantity, unit, category, checked
+        FROM items WHERE list_id = %s ORDER BY id
+        """,
+        (list_id,),
+    ).fetchall()
+    items = [row_to_item(r) for r in rows]
+    order = {name: i for i, name in enumerate(CATEGORIES)}
+    items.sort(key=lambda it: (order.get(it["category"], 99), it["id"]))
+    return items
+
+
+def list_payload(conn, list_id: int) -> dict:
+    row = get_list_or_404(conn, list_id)
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "source_text": row["source_text"],
+        "created_at": row["created_at"],
+        "items": list_items(conn, list_id),
+    }
+
+
+def replace_items(conn, list_id: int, items: list[dict]) -> None:
+    conn.execute("DELETE FROM items WHERE list_id = %s", (list_id,))
+    conn.cursor().executemany(
+        """
+        INSERT INTO items (list_id, name, quantity, unit, category, checked)
+        VALUES (%s, %s, %s, %s, %s, 0)
+        """,
+        [
+            (list_id, it["name"], it["quantity"], it["unit"], it["category"])
+            for it in items
+        ],
+    )
+
+
+def parse_model_json(raw: str) -> list[dict]:
+    text = raw.strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.lower().startswith("json"):
+            text = text[4:]
+        text = text.strip()
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError("модель вернула не JSON") from exc
+    if isinstance(data, dict) and "items" in data:
+        data = data["items"]
+    if not isinstance(data, list) or not data:
+        raise ValueError("ожидался непустой список позиций")
+    items = []
+    for i, entry in enumerate(data):
+        if not isinstance(entry, dict):
+            raise ValueError(f"позиция {i + 1} не объект")
+        name = str(entry.get("name", "")).strip()
+        if not name:
+            raise ValueError(f"позиция {i + 1} без названия")
+        quantity = entry.get("quantity", 1)
+        try:
+            quantity = float(quantity)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"позиция {i + 1}: плохое количество") from exc
+        if quantity <= 0:
+            raise ValueError(f"позиция {i + 1}: количество должно быть больше 0")
+        unit = str(entry.get("unit") or "").strip()
+        items.append(
+            {
+                "name": name,
+                "quantity": quantity,
+                "unit": unit,
+                "category": normalize_category(entry.get("category")),
+            }
+        )
+    return items
+
+
+PROMPT = (
+    "Разбери список покупок. Верни только JSON-массив объектов:\n"
+    '[{"name": "...", "quantity": 1, "unit": "...", "category": "..."}]\n'
+    "Правила:\n"
+    "- не добавляй позиции, которых нет в тексте\n"
+    "- quantity — число; если количество не указано, ставь 1\n"
+    "- unit — единица (л, кг, шт, пачка и т.п.) или пустая строка\n"
+    "- category — строго одно из: " + ", ".join(CATEGORIES) + "\n"
+    "- без пояснений и без markdown\n"
+    "Текст:\n"
+)
+
+
+async def ask_deepseek(text: str) -> str:
+    key = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    if not key:
+        raise HTTPException(500, "Не задан DEEPSEEK_API_KEY")
+    payload = {
+        "model": "deepseek-chat",
+        "messages": [
+            {
+                "role": "system",
+                "content": "Ты разбираешь списки покупок. Отвечай только JSON.",
+            },
+            {"role": "user", "content": PROMPT + text},
+        ],
+        "temperature": 0,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            resp = await client.post(
+                DEEPSEEK_URL,
+                headers={"Authorization": f"Bearer {key}"},
+                json=payload,
+            )
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "Не удалось связаться с DeepSeek") from exc
+    if resp.status_code >= 400:
+        raise HTTPException(502, f"DeepSeek вернул ошибку {resp.status_code}")
+    try:
+        return resp.json()["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise HTTPException(502, "Непонятный ответ DeepSeek") from exc
+
+
+async def parse_text(text: str) -> list[dict]:
+    raw = await ask_deepseek(text.strip())
+    try:
+        return parse_model_json(raw)
+    except ValueError as exc:
+        raise HTTPException(502, str(exc)) from exc
+
+
+@app.get("/")
+def index():
+    return FileResponse(INDEX)
+
+
+@app.get("/api/lists")
+def get_lists():
+    with db() as conn:
+        rows = conn.execute(
+            """
+            SELECT l.id, l.title, l.created_at,
+                   COUNT(i.id) AS item_count,
+                   COALESCE(SUM(i.checked), 0) AS checked_count
+            FROM lists l
+            LEFT JOIN items i ON i.list_id = l.id
+            GROUP BY l.id
+            ORDER BY l.id DESC
+            """
+        ).fetchall()
+    return [
+        {
+            "id": r["id"],
+            "title": r["title"],
+            "created_at": r["created_at"],
+            "item_count": r["item_count"],
+            "checked_count": r["checked_count"],
+        }
+        for r in rows
+    ]
+
+
+@app.post("/api/lists")
+async def create_list(body: ListIn):
+    items = await parse_text(body.text) if body.text.strip() else []
+    with db() as conn:
+        list_id = conn.execute(
+            "INSERT INTO lists (title, source_text) VALUES (%s, %s) RETURNING id",
+            (body.title.strip(), body.text.strip()),
+        ).fetchone()["id"]
+        if items:
+            replace_items(conn, list_id, items)
+        return list_payload(conn, list_id)
+
+
+@app.get("/api/lists/{list_id}")
+def get_list(list_id: int):
+    with db() as conn:
+        return list_payload(conn, list_id)
+
+
+@app.patch("/api/lists/{list_id}")
+async def patch_list(list_id: int, body: ListPatch):
+    items = None
+    if body.text is not None and body.text.strip():
+        items = await parse_text(body.text)
+    with db() as conn:
+        get_list_or_404(conn, list_id)
+        if body.title is not None:
+            conn.execute(
+                "UPDATE lists SET title = %s WHERE id = %s",
+                (body.title.strip(), list_id),
+            )
+        if body.text is not None:
+            conn.execute(
+                "UPDATE lists SET source_text = %s WHERE id = %s",
+                (body.text.strip(), list_id),
+            )
+            if items is None:
+                conn.execute("DELETE FROM items WHERE list_id = %s", (list_id,))
+            else:
+                replace_items(conn, list_id, items)
+        return list_payload(conn, list_id)
+
+
+@app.delete("/api/lists/{list_id}")
+def delete_list(list_id: int):
+    with db() as conn:
+        get_list_or_404(conn, list_id)
+        conn.execute("DELETE FROM items WHERE list_id = %s", (list_id,))
+        conn.execute("DELETE FROM lists WHERE id = %s", (list_id,))
+    return {"ok": True}
+
+
+@app.patch("/api/lists/{list_id}/items/{item_id}")
+def patch_item(list_id: int, item_id: int, body: ItemPatch):
+    fields = []
+    values: list = []
+    if body.checked is not None:
+        fields.append("checked = %s")
+        values.append(int(body.checked))
+    if body.name is not None:
+        fields.append("name = %s")
+        values.append(body.name.strip())
+    if body.quantity is not None:
+        fields.append("quantity = %s")
+        values.append(body.quantity)
+    if body.unit is not None:
+        fields.append("unit = %s")
+        values.append(body.unit.strip())
+    if body.category is not None:
+        fields.append("category = %s")
+        values.append(normalize_category(body.category))
+    if not fields:
+        raise HTTPException(400, "Нечего обновлять")
+    with db() as conn:
+        get_list_or_404(conn, list_id)
+        values.extend([item_id, list_id])
+        cur = conn.execute(
+            f"UPDATE items SET {', '.join(fields)} WHERE id = %s AND list_id = %s",
+            values,
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Позиция не найдена")
+        return list_payload(conn, list_id)
+
+
+@app.delete("/api/lists/{list_id}/items/{item_id}")
+def delete_item(list_id: int, item_id: int):
+    with db() as conn:
+        get_list_or_404(conn, list_id)
+        cur = conn.execute(
+            "DELETE FROM items WHERE id = %s AND list_id = %s",
+            (item_id, list_id),
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Позиция не найдена")
+        return list_payload(conn, list_id)
