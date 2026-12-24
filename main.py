@@ -189,12 +189,73 @@ def normalize_category(value: str | None) -> str:
     return "Прочее"
 
 
+UNIT_ALIASES = {
+    "шт": "шт",
+    "штука": "шт",
+    "штуки": "шт",
+    "штук": "шт",
+    "pcs": "шт",
+    "кг": "кг",
+    "килограмм": "кг",
+    "килограмма": "кг",
+    "килограммов": "кг",
+    "килограм": "кг",
+    "kg": "кг",
+    "г": "г",
+    "гр": "г",
+    "грамм": "г",
+    "грамма": "г",
+    "граммов": "г",
+    "g": "г",
+    "л": "л",
+    "литр": "л",
+    "литра": "л",
+    "литров": "л",
+    "l": "л",
+    "мл": "мл",
+    "миллилитр": "мл",
+    "миллилитра": "мл",
+    "миллилитров": "мл",
+    "уп": "уп",
+    "упак": "уп",
+    "упаковка": "уп",
+    "упаковки": "уп",
+    "упаковок": "уп",
+    "пач": "пач",
+    "пачка": "пач",
+    "пачки": "пач",
+    "пачек": "пач",
+    "бут": "бут",
+    "бутылка": "бут",
+    "бутылки": "бут",
+    "бутылок": "бут",
+    "бан": "бан",
+    "банка": "бан",
+    "банки": "бан",
+    "банок": "бан",
+    "баночка": "бан",
+    "баночки": "бан",
+    "баночек": "бан",
+    "брик": "брик",
+    "брикет": "брик",
+    "брикета": "брик",
+    "брикетов": "брик",
+}
+
+
+def normalize_unit(value: str | None) -> str:
+    raw = (value or "").strip().lower().rstrip(".")
+    if not raw:
+        return "шт"
+    return UNIT_ALIASES.get(raw, (value or "").strip())
+
+
 def row_to_item(row: dict) -> dict:
     return {
         "id": row["id"],
         "name": row["name"],
         "quantity": row["quantity"],
-        "unit": row["unit"],
+        "unit": normalize_unit(row["unit"]),
         "category": row["category"],
         "checked": bool(row["checked"]),
     }
@@ -278,7 +339,7 @@ def parse_model_json(raw: str) -> list[dict]:
             raise ValueError(f"позиция {i + 1}: плохое количество") from exc
         if quantity <= 0:
             raise ValueError(f"позиция {i + 1}: количество должно быть больше 0")
-        unit = str(entry.get("unit") or "").strip()
+        unit = normalize_unit(entry.get("unit"))
         items.append(
             {
                 "name": name,
@@ -296,7 +357,7 @@ PROMPT = (
     "Правила:\n"
     "- не добавляй позиции, которых нет в тексте\n"
     "- quantity — число; если количество не указано, ставь 1\n"
-    "- unit — единица (л, кг, шт, пачка и т.п.) или пустая строка\n"
+    "- unit — короткая единица: шт, кг, г, л, мл, уп, пач, бут, бан; если не указано, ставь шт\n"
     "- category — строго одно из: " + ", ".join(CATEGORIES) + "\n"
     "- без пояснений и без markdown\n"
     "Текст:\n"
@@ -441,7 +502,7 @@ def patch_item(list_id: int, item_id: int, body: ItemPatch):
         values.append(body.quantity)
     if body.unit is not None:
         fields.append("unit = %s")
-        values.append(body.unit.strip())
+        values.append(normalize_unit(body.unit))
     if body.category is not None:
         fields.append("category = %s")
         values.append(normalize_category(body.category))
