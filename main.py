@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
+from auchan import price_items
 from products import canonical_name
 
 ROOT = Path(__file__).resolve().parent
@@ -474,6 +475,13 @@ async def create_list(body: ListIn):
 def get_list(list_id: int):
     with db() as conn:
         return list_payload(conn, list_id)
+
+
+@app.post("/api/lists/{list_id}/auchan")
+async def auchan_prices(list_id: int):
+    with db() as conn:
+        payload = list_payload(conn, list_id)
+    return await price_items(payload["items"])
 
 
 @app.patch("/api/lists/{list_id}")

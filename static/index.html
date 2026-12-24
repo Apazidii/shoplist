@@ -256,7 +256,7 @@
       width: 10px; height: 10px; background: var(--accent-2); transform: rotate(45deg); border-radius: 2px;
     }
     .item {
-      display: grid; grid-template-columns: 48px 1fr auto 44px; gap: 8px; align-items: center;
+      display: grid; grid-template-columns: 48px 1fr auto auto 44px; gap: 8px; align-items: center;
       background: var(--card); border: 1px solid var(--line);
       border-radius: 20px; padding: 8px 8px 8px 4px; margin-bottom: 8px;
     }
@@ -288,6 +288,8 @@
     .qty {
       background: var(--chip); border-radius: 999px; padding: 6px 10px; color: var(--muted); font-size: .9rem;
     }
+    .price { color: var(--accent); font-weight: 650; font-size: .9rem; white-space: nowrap; }
+    .price.miss { color: var(--muted); font-weight: 500; }
     .more {
       width: 44px; height: 44px; border: 0; border-radius: 14px; background: var(--chip);
     }
@@ -362,8 +364,10 @@
             <div>
               <strong id="progress-text">0 из 0 уже в корзине</strong>
               <div class="meta" id="left-text">Можно начинать</div>
+              <div class="meta" id="cart-total"></div>
             </div>
           </div>
+          <button class="hud-toggle" id="auchan-btn" type="button">Цены Ашан</button>
           <div class="chips" id="filters">
             <button class="chip" data-filter="left" aria-pressed="true" type="button">Осталось</button>
             <button class="chip" data-filter="all" aria-pressed="false" type="button">Все</button>
@@ -421,6 +425,7 @@
     let filter = "left";
     let catFilter = "";
     let showOriginal = localStorage.getItem("origNames") === "1";
+    let auchanPrices = null;
 
     function qtyLabel(item) {
       return item.unit ? `${item.quantity} ${item.unit}` : String(item.quantity);
@@ -585,6 +590,10 @@
       document.getElementById("ring-label").textContent = pct + "%";
       document.getElementById("progress-text").textContent = `${done} из ${total} уже в корзине`;
       document.getElementById("left-text").textContent = total - done ? `Осталось ${total - done}` : "Всё собрано";
+      const cart = document.getElementById("cart-total");
+      cart.textContent = auchanPrices
+        ? `Ашан ≈ ${auchanPrices.cart_total.toFixed(0)} ₽ · найдено ${auchanPrices.found} из ${data.items.length}`
+        : "";
       document.querySelectorAll("#filters .chip").forEach((btn) => {
         btn.setAttribute("aria-pressed", btn.dataset.filter === filter ? "true" : "false");
       });
@@ -622,9 +631,22 @@
         <button class="check" type="button" aria-label="Отметить"><i></i></button>
         <div class="name"></div>
         <div class="qty"></div>
+        <div class="price"></div>
         <button class="more" type="button" aria-label="Изменить">✎</button>`;
       row.querySelector(".name").textContent = showOriginal ? (item.original_name || item.name) : item.name;
       row.querySelector(".qty").textContent = qtyLabel(item);
+      const priced = auchanPrices && auchanPrices.items.find((rowPrice) => rowPrice.id === item.id);
+      const priceEl = row.querySelector(".price");
+      if (!priced) {
+        priceEl.textContent = "";
+      } else if (priced.line_total == null) {
+        priceEl.textContent = "нет";
+        priceEl.classList.add("miss");
+        priceEl.title = priced.price_note || "";
+      } else {
+        priceEl.textContent = Math.round(priced.line_total) + " ₽";
+        priceEl.title = [priced.auchan_name, priced.price_note].filter(Boolean).join(" · ");
+      }
       row.querySelector(".check i").textContent = item.checked ? "✓" : "";
       const toggle = () => toggleItem(item, row);
       row.querySelector(".check").addEventListener("click", toggle);
@@ -643,6 +665,7 @@
       showErr("detail-err", "");
       filter = "left";
       catFilter = "";
+      auchanPrices = null;
       renderList(await api(`/api/lists/${id}`));
       showDetail();
       location.hash = `#/lists/${id}`;
@@ -886,6 +909,22 @@
     document.getElementById("list-settings").addEventListener("click", listSettingsSheet);
     document.getElementById("hud-toggle").addEventListener("click", () => {
       setHud(document.getElementById("hud").classList.contains("collapsed"));
+    });
+    document.getElementById("auchan-btn").addEventListener("click", async () => {
+      if (!current) return;
+      const btn = document.getElementById("auchan-btn");
+      btn.disabled = true;
+      btn.textContent = "Ищу в Ашане…";
+      showErr("detail-err", "");
+      try {
+        auchanPrices = await api(`/api/lists/${current.id}/auchan`, { method: "POST" });
+        renderList(current);
+      } catch (e) {
+        showErr("detail-err", e.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Цены Ашан";
+      }
     });
     document.getElementById("back").addEventListener("click", async () => { showHome(); await loadHome(); });
     document.getElementById("filters").addEventListener("click", (e) => {
