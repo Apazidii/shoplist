@@ -17,10 +17,11 @@ services:
   shoplist:
     build: .
     ports:
-      - "8000:8000"
+      - "${PORT:-8000}:${PORT:-8000}"
     env_file:
       - .env
     environment:
+      PORT: ${PORT:-8000}
       DATABASE_URL: postgresql://shoplist:shoplist@db:5432/shoplist
       SHOPLIST_DB: /data/shoplist.db
     volumes:
