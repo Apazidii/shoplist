@@ -195,8 +195,11 @@
 
     .progress-wrap {
       display: grid; grid-template-columns: auto 1fr; gap: 12px; align-items: center;
-      background: var(--card); border: 1px solid var(--line);
+      background: color-mix(in srgb, var(--card) 68%, transparent);
+      border: 1px solid var(--line);
       border-radius: 28px; padding: 12px 14px; margin-bottom: 12px;
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
     }
     .ring {
       width: 64px; height: 64px; border-radius: 50%;
@@ -204,7 +207,8 @@
       background: conic-gradient(var(--accent) calc(var(--p) * 1%), var(--chip) 0);
     }
     .ring span {
-      width: 46px; height: 46px; border-radius: 50%; background: var(--card);
+      width: 46px; height: 46px; border-radius: 50%;
+      background: color-mix(in srgb, var(--card) 82%, transparent);
       display: grid; place-items: center; font-weight: 650; font-size: .85rem;
     }
     .chips { display: flex; gap: 8px; overflow-x: auto; padding: 2px 0 12px; scrollbar-width: none; }
@@ -220,9 +224,12 @@
 
     .detail-pin {
       position: sticky; top: 0; z-index: 5;
-      padding-bottom: 6px;
-      background: color-mix(in srgb, var(--bg) 90%, transparent);
-      backdrop-filter: blur(12px);
+      padding: 4px 8px 8px;
+      border-radius: 24px;
+      overflow: hidden;
+      background: color-mix(in srgb, var(--bg) 46%, transparent);
+      backdrop-filter: blur(22px);
+      -webkit-backdrop-filter: blur(22px);
     }
     #detail .top {
       position: static;
