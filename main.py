@@ -1,5 +1,9 @@
+import hashlib
+import hmac
 import json
 import os
+import re
+import secrets
 import sqlite3
 import time
 from contextlib import asynccontextmanager, contextmanager
@@ -7,7 +11,7 @@ from pathlib import Path
 
 import httpx
 import psycopg
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
@@ -31,6 +35,14 @@ CATEGORIES = [
     "Прочее",
 ]
 CATEGORY_SET = set(CATEGORIES)
+SESSION_COOKIE = "shoplist_session"
+PBKDF2_ROUNDS = 200_000
+CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+VISIBLE_LISTS = """
+    owner_id = %s
+    OR owner_id IN (SELECT friend_id FROM friendships WHERE user_id = %s)
+"""
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
@@ -80,8 +92,66 @@ def db():
         yield conn
 
 
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode(), bytes.fromhex(salt), PBKDF2_ROUNDS
+    )
+    return f"{salt}${digest.hex()}"
+
+
+def check_password(password: str, stored: str) -> bool:
+    try:
+        salt, digest = stored.split("$", 1)
+        got = hashlib.pbkdf2_hmac(
+            "sha256", password.encode(), bytes.fromhex(salt), PBKDF2_ROUNDS
+        )
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(got.hex(), digest)
+
+
+def new_friend_code() -> str:
+    return "".join(secrets.choice(CODE_ALPHABET) for _ in range(8))
+
+
+def normalize_email(value: str) -> str:
+    return value.strip().lower()
+
+
 def init_db() -> None:
     with db() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id SERIAL PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                friend_code TEXT NOT NULL UNIQUE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sessions (
+                token TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS friendships (
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                friend_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                PRIMARY KEY (user_id, friend_id),
+                CHECK (user_id <> friend_id)
+            )
+            """
+        )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS lists (
@@ -92,6 +162,15 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute(
+            "ALTER TABLE lists ADD COLUMN IF NOT EXISTS owner_id INTEGER REFERENCES users(id) ON DELETE CASCADE"
+        )
+        first = conn.execute("SELECT id FROM users ORDER BY id LIMIT 1").fetchone()
+        if first:
+            conn.execute(
+                "UPDATE lists SET owner_id = %s WHERE owner_id IS NULL",
+                (first["id"],),
+            )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS items (
@@ -175,6 +254,21 @@ def migrate_sqlite() -> None:
         conn.execute(
             "SELECT setval(pg_get_serial_sequence('items', 'id'), COALESCE((SELECT MAX(id) FROM items), 1))"
         )
+
+
+class RegisterIn(BaseModel):
+    email: str = Field(min_length=3)
+    name: str = Field(min_length=1)
+    password: str = Field(min_length=6)
+
+
+class LoginIn(BaseModel):
+    email: str = Field(min_length=3)
+    password: str = Field(min_length=1)
+
+
+class FriendIn(BaseModel):
+    code: str = Field(min_length=1)
 
 
 class ListIn(BaseModel):
@@ -276,10 +370,80 @@ def row_to_item(row: dict) -> dict:
     }
 
 
-def get_list_or_404(conn, list_id: int) -> dict:
+def user_from_request(conn, request: Request) -> dict:
+    token = request.cookies.get(SESSION_COOKIE, "")
+    if not token:
+        raise HTTPException(401, "Нужно войти")
     row = conn.execute(
-        "SELECT id, title, source_text, created_at FROM lists WHERE id = %s",
-        (list_id,),
+        """
+        SELECT u.id, u.email, u.name, u.friend_code
+        FROM sessions s
+        JOIN users u ON u.id = s.user_id
+        WHERE s.token = %s
+        """,
+        (token,),
+    ).fetchone()
+    if not row:
+        raise HTTPException(401, "Нужно войти")
+    return row
+
+
+def set_session(response: Response, conn, user_id: int) -> None:
+    token = secrets.token_urlsafe(32)
+    conn.execute(
+        "INSERT INTO sessions (token, user_id) VALUES (%s, %s)",
+        (token, user_id),
+    )
+    response.set_cookie(
+        SESSION_COOKIE,
+        token,
+        httponly=True,
+        samesite="lax",
+        max_age=60 * 60 * 24 * 365,
+        path="/",
+    )
+
+
+def user_payload(conn, user: dict) -> dict:
+    friends = conn.execute(
+        """
+        SELECT u.id, u.name, u.email
+        FROM friendships f
+        JOIN users u ON u.id = f.friend_id
+        WHERE f.user_id = %s
+        ORDER BY u.name, u.id
+        """,
+        (user["id"],),
+    ).fetchall()
+    return {
+        "id": user["id"],
+        "email": user["email"],
+        "name": user["name"],
+        "friend_code": user["friend_code"],
+        "friends": [
+            {"id": r["id"], "name": r["name"], "email": r["email"]} for r in friends
+        ],
+    }
+
+
+def unique_friend_code(conn) -> str:
+    for _ in range(20):
+        code = new_friend_code()
+        if not conn.execute(
+            "SELECT 1 FROM users WHERE friend_code = %s", (code,)
+        ).fetchone():
+            return code
+    raise HTTPException(500, "Не удалось выдать код дружбы")
+
+
+def get_list_or_404(conn, list_id: int, user_id: int) -> dict:
+    row = conn.execute(
+        f"""
+        SELECT id, title, source_text, created_at, owner_id
+        FROM lists
+        WHERE id = %s AND ({VISIBLE_LISTS})
+        """,
+        (list_id, user_id, user_id),
     ).fetchone()
     if not row:
         raise HTTPException(404, "Список не найден")
@@ -300,8 +464,8 @@ def list_items(conn, list_id: int) -> list[dict]:
     return items
 
 
-def list_payload(conn, list_id: int) -> dict:
-    row = get_list_or_404(conn, list_id)
+def list_payload(conn, list_id: int, user_id: int) -> dict:
+    row = get_list_or_404(conn, list_id, user_id)
     return {
         "id": row["id"],
         "title": row["title"],
@@ -432,19 +596,113 @@ def index():
     return FileResponse(INDEX)
 
 
-@app.get("/api/lists")
-def get_lists():
+@app.post("/api/register")
+def register(body: RegisterIn, response: Response):
+    email = normalize_email(body.email)
+    name = body.name.strip()
+    if not EMAIL_RE.match(email):
+        raise HTTPException(400, "Некорректная почта")
+    if not name:
+        raise HTTPException(400, "Укажите имя")
     with db() as conn:
-        rows = conn.execute(
+        if conn.execute("SELECT 1 FROM users WHERE email = %s", (email,)).fetchone():
+            raise HTTPException(409, "Эта почта уже занята")
+        user_id = conn.execute(
             """
+            INSERT INTO users (email, name, password_hash, friend_code)
+            VALUES (%s, %s, %s, %s)
+            RETURNING id
+            """,
+            (email, name, hash_password(body.password), unique_friend_code(conn)),
+        ).fetchone()["id"]
+        conn.execute(
+            "UPDATE lists SET owner_id = %s WHERE owner_id IS NULL",
+            (user_id,),
+        )
+        set_session(response, conn, user_id)
+        user = conn.execute(
+            "SELECT id, email, name, friend_code FROM users WHERE id = %s",
+            (user_id,),
+        ).fetchone()
+        return user_payload(conn, user)
+
+
+@app.post("/api/login")
+def login(body: LoginIn, response: Response):
+    email = normalize_email(body.email)
+    with db() as conn:
+        user = conn.execute(
+            "SELECT id, email, name, friend_code, password_hash FROM users WHERE email = %s",
+            (email,),
+        ).fetchone()
+        if not user or not check_password(body.password, user["password_hash"]):
+            raise HTTPException(401, "Неверная почта или пароль")
+        set_session(response, conn, user["id"])
+        return user_payload(conn, user)
+
+
+@app.post("/api/logout")
+def logout(request: Request, response: Response):
+    token = request.cookies.get(SESSION_COOKIE, "")
+    with db() as conn:
+        if token:
+            conn.execute("DELETE FROM sessions WHERE token = %s", (token,))
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    return {"ok": True}
+
+
+@app.get("/api/me")
+def me(request: Request):
+    with db() as conn:
+        return user_payload(conn, user_from_request(conn, request))
+
+
+@app.post("/api/friends")
+def add_friend(body: FriendIn, request: Request):
+    code = body.code.strip().upper().replace(" ", "")
+    with db() as conn:
+        user = user_from_request(conn, request)
+        friend = conn.execute(
+            "SELECT id, email, name, friend_code FROM users WHERE friend_code = %s",
+            (code,),
+        ).fetchone()
+        if not friend:
+            raise HTTPException(404, "Код дружбы не найден")
+        if friend["id"] == user["id"]:
+            raise HTTPException(400, "Это ваш собственный код")
+        conn.execute(
+            """
+            INSERT INTO friendships (user_id, friend_id) VALUES (%s, %s)
+            ON CONFLICT DO NOTHING
+            """,
+            (user["id"], friend["id"]),
+        )
+        conn.execute(
+            """
+            INSERT INTO friendships (user_id, friend_id) VALUES (%s, %s)
+            ON CONFLICT DO NOTHING
+            """,
+            (friend["id"], user["id"]),
+        )
+        return user_payload(conn, user)
+
+
+@app.get("/api/lists")
+def get_lists(request: Request):
+    with db() as conn:
+        user = user_from_request(conn, request)
+        rows = conn.execute(
+            f"""
             SELECT l.id, l.title, l.created_at,
                    COUNT(i.id) AS item_count,
                    COALESCE(SUM(i.checked), 0) AS checked_count
             FROM lists l
             LEFT JOIN items i ON i.list_id = l.id
+            WHERE {VISIBLE_LISTS.replace("owner_id", "l.owner_id")}
             GROUP BY l.id
             ORDER BY l.id DESC
-            """
+            """,
+            (user["id"], user["id"]),
         ).fetchall()
     return [
         {
@@ -459,38 +717,47 @@ def get_lists():
 
 
 @app.post("/api/lists")
-async def create_list(body: ListIn):
+async def create_list(body: ListIn, request: Request):
+    with db() as conn:
+        user_from_request(conn, request)
     items = await parse_text(body.text) if body.text.strip() else []
     with db() as conn:
+        user = user_from_request(conn, request)
         list_id = conn.execute(
-            "INSERT INTO lists (title, source_text) VALUES (%s, %s) RETURNING id",
-            (body.title.strip(), body.text.strip()),
+            "INSERT INTO lists (title, source_text, owner_id) VALUES (%s, %s, %s) RETURNING id",
+            (body.title.strip(), body.text.strip(), user["id"]),
         ).fetchone()["id"]
         if items:
             replace_items(conn, list_id, items)
-        return list_payload(conn, list_id)
+        return list_payload(conn, list_id, user["id"])
 
 
 @app.get("/api/lists/{list_id}")
-def get_list(list_id: int):
+def get_list(list_id: int, request: Request):
     with db() as conn:
-        return list_payload(conn, list_id)
+        user = user_from_request(conn, request)
+        return list_payload(conn, list_id, user["id"])
 
 
 @app.post("/api/lists/{list_id}/auchan")
-async def auchan_prices(list_id: int):
+async def auchan_prices(list_id: int, request: Request):
     with db() as conn:
-        payload = list_payload(conn, list_id)
+        user = user_from_request(conn, request)
+        payload = list_payload(conn, list_id, user["id"])
     return await price_items(payload["items"])
 
 
 @app.patch("/api/lists/{list_id}")
-async def patch_list(list_id: int, body: ListPatch):
+async def patch_list(list_id: int, body: ListPatch, request: Request):
+    with db() as conn:
+        user = user_from_request(conn, request)
+        get_list_or_404(conn, list_id, user["id"])
     items = None
     if body.text is not None and body.text.strip():
         items = await parse_text(body.text)
     with db() as conn:
-        get_list_or_404(conn, list_id)
+        user = user_from_request(conn, request)
+        get_list_or_404(conn, list_id, user["id"])
         if body.title is not None:
             conn.execute(
                 "UPDATE lists SET title = %s WHERE id = %s",
@@ -505,20 +772,21 @@ async def patch_list(list_id: int, body: ListPatch):
                 conn.execute("DELETE FROM items WHERE list_id = %s", (list_id,))
             else:
                 replace_items(conn, list_id, items)
-        return list_payload(conn, list_id)
+        return list_payload(conn, list_id, user["id"])
 
 
 @app.delete("/api/lists/{list_id}")
-def delete_list(list_id: int):
+def delete_list(list_id: int, request: Request):
     with db() as conn:
-        get_list_or_404(conn, list_id)
+        user = user_from_request(conn, request)
+        get_list_or_404(conn, list_id, user["id"])
         conn.execute("DELETE FROM items WHERE list_id = %s", (list_id,))
         conn.execute("DELETE FROM lists WHERE id = %s", (list_id,))
     return {"ok": True}
 
 
 @app.patch("/api/lists/{list_id}/items/{item_id}")
-def patch_item(list_id: int, item_id: int, body: ItemPatch):
+def patch_item(list_id: int, item_id: int, body: ItemPatch, request: Request):
     fields = []
     values: list = []
     if body.checked is not None:
@@ -542,7 +810,8 @@ def patch_item(list_id: int, item_id: int, body: ItemPatch):
     if not fields:
         raise HTTPException(400, "Нечего обновлять")
     with db() as conn:
-        get_list_or_404(conn, list_id)
+        user = user_from_request(conn, request)
+        get_list_or_404(conn, list_id, user["id"])
         values.extend([item_id, list_id])
         cur = conn.execute(
             f"UPDATE items SET {', '.join(fields)} WHERE id = %s AND list_id = %s",
@@ -550,17 +819,18 @@ def patch_item(list_id: int, item_id: int, body: ItemPatch):
         )
         if cur.rowcount == 0:
             raise HTTPException(404, "Позиция не найдена")
-        return list_payload(conn, list_id)
+        return list_payload(conn, list_id, user["id"])
 
 
 @app.delete("/api/lists/{list_id}/items/{item_id}")
-def delete_item(list_id: int, item_id: int):
+def delete_item(list_id: int, item_id: int, request: Request):
     with db() as conn:
-        get_list_or_404(conn, list_id)
+        user = user_from_request(conn, request)
+        get_list_or_404(conn, list_id, user["id"])
         cur = conn.execute(
             "DELETE FROM items WHERE id = %s AND list_id = %s",
             (item_id, list_id),
         )
         if cur.rowcount == 0:
             raise HTTPException(404, "Позиция не найдена")
-        return list_payload(conn, list_id)
+        return list_payload(conn, list_id, user["id"])

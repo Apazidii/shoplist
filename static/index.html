@@ -319,6 +319,22 @@
     .primary { background: var(--accent); color: var(--accent-ink); border: 0; border-radius: 16px; min-height: 48px; padding: 0 16px; }
     .danger { background: var(--danger); color: #fff; border: 0; border-radius: 16px; min-height: 48px; padding: 0 16px; }
     label { display: block; margin: 10px 0 6px; color: var(--muted); font-size: .9rem; }
+    .auth-card {
+      background: var(--card); border: 1px solid var(--line);
+      border-radius: 26px 10px 26px 10px; padding: 18px 16px 16px;
+      box-shadow: var(--shadow); margin-top: 18px;
+    }
+    .auth-card .primary { width: 100%; margin-top: 16px; }
+    .auth-tabs { display: flex; gap: 8px; margin: 16px 0 4px; }
+    .friend-code {
+      font-family: Fraunces, Palatino, serif; font-size: 1.6rem;
+      letter-spacing: .14em; margin: 4px 0 8px;
+    }
+    .friend {
+      display: flex; justify-content: space-between; gap: 8px; align-items: center;
+      background: var(--card); border: 1px solid var(--line);
+      border-radius: 16px; padding: 10px 12px;
+    }
 
     @media (min-width: 800px) {
       .app { padding-top: 24px; }
@@ -334,10 +350,35 @@
   <div class="blob blob-c"></div>
 
   <div class="app">
-    <section id="home">
+    <section id="auth">
       <header class="top">
         <div class="brand">
           <p class="eyebrow">в магазин</p>
+          <h1>Списки</h1>
+        </div>
+      </header>
+      <div class="auth-tabs">
+        <button class="chip" id="tab-login" type="button" aria-pressed="true">Войти</button>
+        <button class="chip" id="tab-register" type="button" aria-pressed="false">Регистрация</button>
+      </div>
+      <form class="auth-card" id="auth-form">
+        <div id="auth-name-wrap" class="hidden">
+          <label for="auth-name">Имя</label>
+          <input class="field" id="auth-name" type="text" autocomplete="name" enterkeyhint="next">
+        </div>
+        <label for="auth-email">Почта</label>
+        <input class="field" id="auth-email" type="email" autocomplete="username" enterkeyhint="next">
+        <label for="auth-password">Пароль</label>
+        <input class="field" id="auth-password" type="password" autocomplete="current-password" enterkeyhint="go">
+        <p class="err hidden" id="auth-err"></p>
+        <button class="primary" id="auth-submit" type="submit">Войти</button>
+      </form>
+    </section>
+
+    <section id="home" class="hidden">
+      <header class="top">
+        <div class="brand">
+          <p class="eyebrow" id="home-eyebrow">в магазин</p>
           <h1>Списки</h1>
         </div>
         <button class="icon-btn" id="app-settings" type="button" aria-label="Настройки приложения">⚙</button>
@@ -385,7 +426,7 @@
     </section>
   </div>
 
-  <button class="fab" id="fab" type="button" aria-label="Новый список">+</button>
+  <button class="fab hidden" id="fab" type="button" aria-label="Новый список">+</button>
 
   <div class="sheet-bg hidden" id="sheet-bg">
     <div class="sheet" id="sheet"></div>
@@ -413,6 +454,7 @@
       ["ice", "Лёд", "#1d4e89"],
     ];
 
+    const auth = document.getElementById("auth");
     const home = document.getElementById("home");
     const detail = document.getElementById("detail");
     const listsEl = document.getElementById("lists");
@@ -422,6 +464,8 @@
     const sheet = document.getElementById("sheet");
     let lists = [];
     let current = null;
+    let me = null;
+    let authMode = "login";
     let filter = "left";
     let catFilter = "";
     let showOriginal = localStorage.getItem("origNames") === "1";
@@ -434,7 +478,18 @@
     async function api(url, opts) {
       const res = await fetch(url, opts);
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Ошибка запроса");
+      if (!res.ok) {
+        const detail = typeof data.detail === "string"
+          ? data.detail
+          : (Array.isArray(data.detail) && data.detail[0] && data.detail[0].msg) || "Ошибка запроса";
+        const err = new Error(detail);
+        err.status = res.status;
+        if (res.status === 401 && url !== "/api/login" && url !== "/api/register") {
+          me = null;
+          showAuth();
+        }
+        throw err;
+      }
       return data;
     }
 
@@ -464,18 +519,41 @@
       sheetBg.classList.remove("hidden");
     }
 
+    function showAuth() {
+      current = null;
+      auth.classList.remove("hidden");
+      home.classList.add("hidden");
+      detail.classList.add("hidden");
+      fab.classList.add("hidden");
+      location.hash = "";
+    }
+
     function showHome() {
       current = null;
+      auth.classList.add("hidden");
       home.classList.remove("hidden");
       detail.classList.add("hidden");
       fab.classList.remove("hidden");
+      document.getElementById("home-eyebrow").textContent = me ? me.name : "в магазин";
       location.hash = "";
     }
 
     function showDetail() {
+      auth.classList.add("hidden");
       home.classList.add("hidden");
       detail.classList.remove("hidden");
       fab.classList.add("hidden");
+    }
+
+    function setAuthMode(mode) {
+      authMode = mode;
+      const register = mode === "register";
+      document.getElementById("tab-login").setAttribute("aria-pressed", register ? "false" : "true");
+      document.getElementById("tab-register").setAttribute("aria-pressed", register ? "true" : "false");
+      document.getElementById("auth-name-wrap").classList.toggle("hidden", !register);
+      document.getElementById("auth-submit").textContent = register ? "Создать аккаунт" : "Войти";
+      document.getElementById("auth-password").autocomplete = register ? "new-password" : "current-password";
+      showErr("auth-err", "");
     }
 
     function renderLists() {
@@ -742,9 +820,36 @@
 
     function appSettingsSheet() {
       openSheet(`
-        <h3>Настройки приложения</h3>
-        <p class="muted">Цветовая тема</p>
-        <div class="menu" id="theme-menu"></div>`);
+        <h3>Настройки</h3>
+        <p class="muted" id="account-line"></p>
+        <p class="muted">Код дружбы — его можно отправить другу, списки станут общими</p>
+        <div class="friend-code" id="friend-code"></div>
+        <button class="pill ghost" id="copy-code" type="button">Скопировать код</button>
+        <label for="friend-input">Добавить друга по коду</label>
+        <input class="field" id="friend-input" type="text" maxlength="16" autocomplete="off" spellcheck="false">
+        <div class="actions">
+          <button class="primary" id="add-friend" type="button">Добавить</button>
+        </div>
+        <p class="err hidden" id="friend-err"></p>
+        <div class="stack" id="friends" style="margin-top:12px"></div>
+        <p class="muted" style="margin-top:16px">Цветовая тема</p>
+        <div class="menu" id="theme-menu"></div>
+        <div class="actions">
+          <button class="pill ghost" id="logout" type="button">Выйти</button>
+        </div>`);
+      document.getElementById("account-line").textContent = `${me.name} · ${me.email}`;
+      document.getElementById("friend-code").textContent = me.friend_code;
+      renderFriends();
+      document.getElementById("copy-code").onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(me.friend_code);
+          document.getElementById("copy-code").textContent = "Скопировано";
+        } catch {
+          document.getElementById("copy-code").textContent = me.friend_code;
+        }
+      };
+      document.getElementById("add-friend").onclick = addFriend;
+      document.getElementById("logout").onclick = logout;
       const menu = document.getElementById("theme-menu");
       for (const [id, label] of THEMES) {
         const btn = document.createElement("button");
@@ -757,6 +862,54 @@
         menu.append(btn);
       }
       setTheme(localStorage.getItem("theme") || "market");
+    }
+
+    function renderFriends() {
+      const box = document.getElementById("friends");
+      if (!box) return;
+      box.innerHTML = "";
+      if (!me.friends.length) {
+        box.innerHTML = "<div class='empty'>Пока нет друзей. Обменяйтесь кодами.</div>";
+        return;
+      }
+      for (const friend of me.friends) {
+        const row = document.createElement("div");
+        row.className = "friend";
+        row.innerHTML = "<strong></strong><span class='meta'></span>";
+        row.querySelector("strong").textContent = friend.name;
+        row.querySelector(".meta").textContent = friend.email;
+        box.append(row);
+      }
+    }
+
+    async function addFriend() {
+      const btn = document.getElementById("add-friend");
+      btn.disabled = true;
+      showErr("friend-err", "");
+      try {
+        me = await api("/api/friends", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: document.getElementById("friend-input").value }),
+        });
+        document.getElementById("friend-input").value = "";
+        renderFriends();
+        await loadHome();
+      } catch (e) {
+        showErr("friend-err", e.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function logout() {
+      try {
+        await api("/api/logout", { method: "POST" });
+      } catch {}
+      me = null;
+      lists = [];
+      closeSheet();
+      showAuth();
     }
 
     function listSettingsSheet() {
@@ -906,6 +1059,33 @@
     document.getElementById("search").addEventListener("input", renderLists);
     document.getElementById("fab").addEventListener("click", createSheet);
     document.getElementById("app-settings").addEventListener("click", appSettingsSheet);
+    document.getElementById("tab-login").addEventListener("click", () => setAuthMode("login"));
+    document.getElementById("tab-register").addEventListener("click", () => setAuthMode("register"));
+    document.getElementById("auth-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById("auth-submit");
+      btn.disabled = true;
+      showErr("auth-err", "");
+      try {
+        const payload = {
+          email: document.getElementById("auth-email").value,
+          password: document.getElementById("auth-password").value,
+        };
+        if (authMode === "register") payload.name = document.getElementById("auth-name").value;
+        me = await api(authMode === "register" ? "/api/register" : "/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        document.getElementById("auth-password").value = "";
+        showHome();
+        await loadHome();
+      } catch (err) {
+        showErr("auth-err", err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
     document.getElementById("list-settings").addEventListener("click", listSettingsSheet);
     document.getElementById("hud-toggle").addEventListener("click", () => {
       setHud(document.getElementById("hud").classList.contains("collapsed"));
@@ -936,6 +1116,15 @@
     sheetBg.addEventListener("click", (e) => { if (e.target === sheetBg) closeSheet(); });
 
     async function boot() {
+      try {
+        me = await api("/api/me");
+      } catch (e) {
+        if (e.status === 401) {
+          showAuth();
+          return;
+        }
+        throw e;
+      }
       const match = location.hash.match(/^#\/lists\/(\d+)$/);
       if (match) await openList(match[1]);
       else { showHome(); await loadHome(); }

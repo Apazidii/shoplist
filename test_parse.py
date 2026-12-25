@@ -1,5 +1,5 @@
 from auchan import estimate_line, pick_product
-from main import normalize_unit, parse_model_json
+from main import check_password, hash_password, new_friend_code, normalize_unit, parse_model_json
 from products import canonical_name
 
 
@@ -79,6 +79,15 @@ def test_auchan_pick_and_estimate():
     assert cuc["code"] == "cuckg"
 
 
+def test_password_and_friend_code():
+    stored = hash_password("secret1")
+    assert check_password("secret1", stored)
+    assert not check_password("secret2", stored)
+    code = new_friend_code()
+    assert len(code) == 8
+    assert code.isalnum()
+
+
 def test_unknown_category_falls_back():
     items = parse_model_json('[{"name": "соль", "category": "Космос"}]')
     assert items[0]["category"] == "Прочее"
@@ -99,6 +108,7 @@ if __name__ == "__main__":
     test_unit_aliases_and_default()
     test_product_aliases_and_typos()
     test_auchan_pick_and_estimate()
+    test_password_and_friend_code()
     test_unknown_category_falls_back()
     test_garbage_rejected()
     print("ok")
